@@ -1,8 +1,12 @@
 # ContractLens
 
-Question answering over contracts and regulatory filings, where every sentence of the answer cites the passage it came from. Ask "what is the liability cap in the Helix agreement?" and get the clause, the section it lives in, and a grounding check that flags any citation the passage doesn't actually support. Before every release, an evaluation harness runs 150 gold questions through the system and blocks the deploy if faithfulness or relevance regress.
+[![CI](https://github.com/pritichaudhariii/ContractLens/actions/workflows/ci.yml/badge.svg)](https://github.com/pritichaudhariii/ContractLens/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-Built with Python, LangGraph, FastAPI, Azure AI Foundry, PostgreSQL + pgvector, Docker and AWS ECS.
+Question answering over contracts and regulatory filings, where every sentence of the answer cites the passage it came from. Ask "what is the liability cap in the Helix agreement?" and get the clause, the section it lives in, and a grounding check that flags any citation the passage does not actually support. Before every release, an evaluation harness runs 150 gold questions through the system and blocks the deploy if faithfulness or relevance regress; the same harness compares models on the same questions and measures how much each retrieval decision is worth.
+
+**Stack:** Python 3.12 · LangGraph · FastAPI · PostgreSQL + pgvector · any model provider (Gemini, OpenAI, Azure AI Foundry, Anthropic, Voyage, OpenRouter, Groq, DeepSeek, local Ollama) · Docker · Terraform for AWS ECS · GitHub Actions
 
 ![ContractLens: a streamed answer with the workflow trace, one citation flagged as unsupported, and the sources behind it](docs/screenshot.png)
 
@@ -18,39 +22,55 @@ Built with Python, LangGraph, FastAPI, Azure AI Foundry, PostgreSQL + pgvector, 
 ## What's in it
 
 - **LangGraph workflow**: `analyze_query → retrieve → process_context → generate → ground_check`, with a revision loop when a citation fails verification and an abstain path when nothing relevant is found. The API streams each node as it finishes, and the UI shows the run live.
-- **Hybrid retrieval on pgvector**: vector search (HNSW) plus full-text search (GIN), fused with reciprocal rank fusion. Questions that name a document ("the NDA", "the 10-K") are scoped to it before searching.
+- **Hybrid retrieval on pgvector**: vector search (HNSW) plus full-text search (GIN), fused with reciprocal rank fusion. Questions that name a document ("the NDA", "the 10-K") are scoped to it before searching, which the ablation below shows is the single biggest retrieval win on this kind of corpus.
 - **Section-aware ingestion**: PDFs, Markdown and text are chunked at clause boundaries so each citation carries a document, section, page and the character span of its supporting sentence. Click a citation and the document opens there.
-- **Eval harness with a release gate**: 150 questions across 10 documents, scored on faithfulness, relevance, fact correctness, retrieval hit rate and citation precision against thresholds in `evals/thresholds.yaml`. Exit code 1 fails the build.
-- **Azure AI Foundry models**: answers, embeddings and the eval judge run on Foundry deployments (by default `gpt-4o-mini` for answers, `text-embedding-3-small` for embeddings, and an optional stronger judge such as `gpt-4o`). Both Foundry endpoint styles are supported: Azure OpenAI deployments, and the Foundry model inference API for any model in the project (Llama, Mistral, Phi…). Rate limits and transient errors are retried with backoff, honouring `Retry-After`.
-- **Runs without keys**: deterministic embeddings and an extractive stand-in model let the whole stack, harness included, run in CI. Point it at Azure AI Foundry for real answers and an LLM judge.
+- **Grounding check outside the model**: every cited sentence is checked against the passage it cites, with numbers and amounts weighted heavily. An unsupported citation gets one revision pass and is then flagged on the answer rather than hidden.
+- **Eval harness with a release gate**: 150 questions across 10 documents, scored on faithfulness and relevance (LLM judge), fact correctness, retrieval hit rate, citation precision and grounded rate against thresholds in `evals/thresholds.yaml`. Exit code 1 fails the build. Every report carries tokens and list-price cost per 1,000 questions.
+- **Model comparison and retrieval ablation**: `contractlens compare` runs the same questions through several models with one pinned judge and writes one table; `contractlens retrieval-eval` scores vector-only, keyword-only and hybrid retrieval, scoped and unscoped, on recall and rank of the gold section.
+- **Any model provider**: Azure AI Foundry, Anthropic and Voyage have their own adapters; Gemini, OpenAI, OpenRouter, Groq, DeepSeek and a local Ollama share one OpenAI-compatible client for generation, embeddings and the judge. Setting one key is enough. Rate limits and transient errors are retried with backoff, honouring `Retry-After`.
+- **Runs without keys**: a deterministic extractive stand-in model and hashing embeddings let the whole stack, harness included, run in CI and are the floor every real model is compared against.
 - **Deployable**: Dockerfile, Compose stack with pgvector, Terraform for ECS Fargate + RDS + ALB, and GitHub Actions for CI and gated deploys. Structured request logs with request ids.
 
 ## How it works
 
-```
-POST /ask ──▶ analyze_query ──▶ retrieve ──▶ process_context ──▶ generate ──▶ ground_check ──▶ answer
-               scope to the      vector +      rerank, dedupe,    numbered       verify every
-               named document    full-text     fit to budget      passages       citation
-                                    │
-                                    └── nothing relevant ──▶ "not in the documents"
-```
+![architecture: ingestion into pgvector, the LangGraph answering workflow with a grounding check and revision loop, and the evaluation, ablation and surfaces around it](docs/architecture.svg)
 
-The UI, the CLI and the eval harness all call the same graph the API does.
+The UI, the CLI and the eval harness all call the same graph the API does. The decisions behind this shape, what they cost, and a production path are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Evaluation
 
-`contractlens eval` runs every gold question, writes `reports/latest.md`, and compares the aggregates to the active profile's thresholds. Latest offline run (stand-in model, real PostgreSQL + pgvector, all 150 questions):
+The gold set is 150 questions over 10 fictional documents written for this project (an MSA, an NDA, a DPA, a SaaS subscription, a lease, a credit agreement, an executive employment contract, a 10-K, an 8-K and a proxy statement), each with a reference answer, the facts a correct answer must contain, and the document and section it comes from. Because the documents are fictional, every gold fact is verifiable against its source.
 
-| Metric | Value | Gate |
-| --- | ---: | ---: |
-| Faithfulness | 0.92 | ≥ 0.90 |
-| Retrieval hit rate | 0.97 | ≥ 0.95 |
-| Citation precision | 0.93 | ≥ 0.90 |
-| Grounded rate | 1.00 | ≥ 0.90 |
-| Fact correctness | 0.82 | ≥ 0.70 |
-| Answer relevance | 0.59 | ≥ 0.55 |
+### Models on the same questions
 
-Relevance is bounded by the extractive stand-in in the offline profile; the retrieval, grounding and citation numbers exercise the same code that runs in production. The report also breaks results down by question type and by document and lists every miss.
+| Model | Faithfulness | Relevance | Facts | Retrieval hit | Citation precision | Grounded | Abstained | p50 | p95 | Tokens / question | Cost / 1K questions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| extractive stand-in (no LLM) | 91% | 59% | 81% | 97% | 93% | 100% | 1% | 0.0s | 0.0s | 0 | $0.00 |
+
+*Faithfulness* and *relevance* are the judge's scores (claims supported by the passages; answer matches the reference). *Facts* is the share of expected facts present in the answer. *Retrieval hit* is whether the gold document reached the model. *Citation precision* is the share of citations pointing at the gold document. *Grounded* is the share of answers where every citation passed the grounding check. Cost uses list prices from `contractlens/evals/pricing.py`; the judge's own tokens are not included.
+
+**Where this table stands.** The row above is the offline floor: an extractive stand-in that copies the best-matching sentences out of the retrieved passages, scored by the heuristic judge. Its retrieval hit rate, citation precision and grounded rate exercise the same code that runs with a real model, which is why those columns are already high; its relevance is bounded by extraction. Model rows are added with `contractlens compare -c gemini:gemini-3.5-flash-lite -c openai:gpt-4.1-mini ...` on the same questions with one pinned LLM judge, and the JSON behind every row lands in `docs/eval_reports/compare/`. The first real-model row (Gemini 3.5 Flash-Lite, LLM judge) is queued behind the free tier's daily request cap, which today's runs used up; it will replace this paragraph.
+
+### What each retrieval decision is worth
+
+`contractlens retrieval-eval` runs every gold question through vector-only, keyword-only and hybrid retrieval, with and without document scoping, and reports whether the gold document and the gold *section* made it into the top k and at what rank. The table below is the offline run (hashing embeddings, deterministic, part of CI); the full report with every row is in [docs/retrieval-ablation.md](docs/retrieval-ablation.md).
+
+| Retrieval | Scoped to the named document | doc recall@8 | section recall@8 | MRR (document) | MRR (section) |
+| --- | :---: | ---: | ---: | ---: | ---: |
+| vector | yes | 0.967 | 0.912 | 0.946 | 0.639 |
+| vector | no | 0.960 | 0.735 | 0.791 | 0.516 |
+| keyword | yes | 0.973 | 0.939 | 0.962 | 0.792 |
+| keyword | no | 1.000 | 0.939 | 0.938 | 0.759 |
+| hybrid | yes | 0.973 | 0.939 | 0.958 | 0.752 |
+| hybrid | no | 0.993 | 0.878 | 0.898 | 0.678 |
+
+Two things to read from it. Scoping the question to the document it names is the big win: for vector search it lifts section recall at k=8 from 0.74 to 0.91 and the rank of the gold section (MRR) from 0.79 to 0.95. And with the offline hashing embedder, keyword search is the stronger single retriever on this corpus, because the gold questions reuse clause vocabulary; hybrid matches it rather than beating it, and its margin over vector-only (section recall 0.88 vs 0.74 unscoped) is the argument for fusion. With a real embedding model the vector side gets much stronger and the retrievers disagree more, which is exactly when rank fusion earns its place; the command exists so that claim is re-checked rather than assumed whenever the embedder changes.
+
+```bash
+contractlens eval                                   # the release gate: metrics vs thresholds, exit 1 on a miss
+contractlens compare -c fake -c gemini:gemini-3.5-flash-lite -c openai:gpt-4.1-mini   # one table, docs/model-comparison.md
+contractlens retrieval-eval                         # the ablation, docs/retrieval-ablation.md
+```
 
 ## Run it
 
@@ -72,10 +92,10 @@ Then try:
 ```bash
 contractlens ask "How long does the NDA's confidentiality obligation survive?"
 contractlens eval                  # the release gate
-pytest                             # 28 tests, including a real pgvector suite
+pytest                             # 39 tests, including a real pgvector suite
 ```
 
-For real answers, copy `.env.example` to `.env` and set `AZURE_FOUNDRY_ENDPOINT`, `AZURE_FOUNDRY_API_KEY` and your deployment names. When Foundry is configured it is used automatically for generation, embeddings and the judge. Changing embedding providers changes the vector size, so re-ingest afterwards. Without Docker, the API falls back to an in-memory store, and `contractlens eval --embedded-postgres` starts a throwaway pgvector on its own.
+For real answers, copy `.env.example` to `.env` and set one key: `GEMINI_API_KEY` (free tier is enough; Gemini is then used for answers, embeddings and the judge), `OPENAI_API_KEY`, or the Azure AI Foundry endpoint and key. `LLM_MODEL`, `JUDGE_MODEL`, `EMBEDDING_MODEL` and `EMBEDDING_DIMENSION` override the defaults. Changing embedding providers changes the vector size, so re-ingest afterwards. Without Docker, the API falls back to an in-memory store, and `--embedded-postgres` on `eval`, `compare` and `retrieval-eval` starts a throwaway pgvector on its own.
 
 ## API
 
@@ -92,17 +112,21 @@ Set `API_KEY` to require an `X-API-Key` header.
 
 ## Deploy
 
-`infra/terraform` provisions a VPC, ECS Fargate service behind an ALB, RDS PostgreSQL 16, ECR, Secrets Manager and autoscaling. `terraform apply` with a DB password and your Azure AI Foundry endpoint and key (stored in Secrets Manager and injected into the task), then push an image. The deploy workflow runs the eval harness in the production profile against Foundry as the gate, pushes the image to ECR and rolls the service forward.
+`infra/terraform` provisions a VPC, ECS Fargate service behind an ALB, RDS PostgreSQL 16, ECR, Secrets Manager and autoscaling. `terraform apply` with a DB password and your model provider's endpoint and key (stored in Secrets Manager and injected into the task), then push an image. The deploy workflow runs the eval harness in the production profile as the gate, pushes the image to ECR and rolls the service forward.
 
 ## Layout
 
 ```
-src/contractlens/     graph, retrieval, scoping, grounding, ingest/, store/, evals/, api/, ui/
+src/contractlens/
+├── graph.py          the LangGraph workflow: analyze, retrieve, process, generate, ground-check, abstain
+├── retrieval.py      hybrid retrieval with reciprocal rank fusion      scope.py   which document a question names
+├── grounding.py      per-sentence citation check                      ingest/    parse · section-aware chunking
+├── store/            pgvector (HNSW + GIN) and an in-memory twin      embeddings.py · llm.py · providers.py · rerank.py
+├── evals/            gold set · metrics · judges · harness (release gate) · compare · retrieval_eval · pricing
+├── api/ · ui/        FastAPI with SSE streaming · single-file web UI (answer, viewer, evals)
 data/corpus/          10 sample documents          data/gold/   150-question gold set
-docs/                 screenshots
+docs/                 DESIGN.md · architecture.svg · model-comparison.md · retrieval-ablation.md · eval_reports/ · screenshots
 evals/thresholds.yaml release gate                 infra/       AWS ECS Terraform
 ```
-
-The sample documents are fictional and written for this project, so every gold fact can be verified against its source.
 
 MIT licensed.
