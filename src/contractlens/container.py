@@ -46,6 +46,25 @@ class Container:
         self.store.close()
 
 
+COMPAT = ("gemini", "openai", "openrouter", "groq", "deepseek", "ollama")
+
+
+def _embedding_key(settings: Settings, provider: str) -> str | None:
+    return settings.compat_api_key(provider) if provider in COMPAT else settings.voyage_api_key
+
+
+def _build_llm(settings: Settings, provider: str, model: str | None, foundry: FoundryClient | None) -> LLM:
+    if provider in COMPAT:
+        return build_llm(
+            provider,
+            api_key=settings.compat_api_key(provider),
+            model=model,
+            base_url=settings.compat_base_url(provider),
+            timeout_s=settings.llm_timeout_s,
+        )
+    return build_llm(provider, api_key=settings.anthropic_api_key, model=model, foundry=foundry)
+
+
 def build_container(settings: Settings | None = None, *, store: DocumentStore | None = None) -> Container:
     settings = settings or get_settings()
 
@@ -61,12 +80,15 @@ def build_container(settings: Settings | None = None, *, store: DocumentStore | 
             )
         )
 
+    embedding_provider = settings.resolved_embedding_provider
     embedder = build_embedder(
-        settings.resolved_embedding_provider,
-        api_key=settings.voyage_api_key,
+        embedding_provider,
+        api_key=_embedding_key(settings, embedding_provider),
         model=settings.resolved_embedding_model,
         dimension=settings.embedding_dimension,
         foundry=foundry,
+        base_url=settings.compat_base_url(embedding_provider) if embedding_provider in COMPAT else None,
+        timeout_s=settings.llm_timeout_s,
     )
     if store is None:
         if settings.resolved_store_backend == "pgvector":
@@ -75,11 +97,11 @@ def build_container(settings: Settings | None = None, *, store: DocumentStore | 
         else:
             store = InMemoryStore()
     provider = settings.resolved_llm_provider
-    llm = build_llm(provider, api_key=settings.anthropic_api_key, model=settings.resolved_llm_model, foundry=foundry)
+    llm = _build_llm(settings, provider, settings.resolved_llm_model, foundry)
     judge_llm = (
         llm
         if settings.resolved_judge_model == settings.resolved_llm_model
-        else build_llm(provider, api_key=settings.anthropic_api_key, model=settings.resolved_judge_model, foundry=foundry)
+        else _build_llm(settings, provider, settings.resolved_judge_model, foundry)
     )
     reranker = build_reranker(settings.resolved_reranker, api_key=settings.voyage_api_key, model=settings.rerank_model)
     ingestor = Ingestor(store, embedder, chunk_size=settings.chunk_size_chars, overlap=settings.chunk_overlap_chars)

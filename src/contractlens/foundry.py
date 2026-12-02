@@ -26,6 +26,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from contractlens.providers import ssl_context
+
 log = logging.getLogger(__name__)
 
 RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504}
@@ -72,7 +74,7 @@ class FoundryClient:
         while True:
             request = urllib.request.Request(url, data=data, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(request, timeout=self.config.timeout_s) as response:
+                with urllib.request.urlopen(request, timeout=self.config.timeout_s, context=ssl_context()) as response:
                     return json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", errors="replace")

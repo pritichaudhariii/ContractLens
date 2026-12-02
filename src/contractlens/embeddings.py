@@ -16,6 +16,8 @@ import re
 from abc import ABC, abstractmethod
 
 from contractlens.foundry import FoundryClient
+from contractlens.providers import ClientConfig, OpenAICompatClient
+from contractlens.providers import embeddings as compat_embeddings
 
 TOKEN = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
 
@@ -100,6 +102,44 @@ class FoundryEmbedder(Embedder):
         return vectors
 
 
+class OpenAICompatEmbedder(Embedder):
+    """Embeddings from any OpenAI-compatible endpoint (Gemini's gemini-embedding-001, OpenAI's
+    text-embedding-3-*, Ollama's nomic-embed-text...), batched, returned in input order."""
+
+    def __init__(
+        self,
+        client: OpenAICompatClient,
+        model: str,
+        dimension: int,
+        *,
+        provider: str = "openai_compat",
+        batch_size: int = 64,
+    ) -> None:
+        self.client = client
+        self.model = model
+        self.dimension = dimension
+        self.name = provider
+        self.batch_size = batch_size
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        out: list[list[float]] = []
+        for i in range(0, len(texts), self.batch_size):
+            out.extend(self._embed(texts[i : i + self.batch_size]))
+        return out
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed([text])[0]
+
+    def _embed(self, batch: list[str]) -> list[list[float]]:
+        vectors = compat_embeddings(self.client, self.model, batch, dimension=self.dimension)
+        if vectors and len(vectors[0]) != self.dimension:
+            raise RuntimeError(
+                f"Embedding model {self.model} returned {len(vectors[0])} dimensions; "
+                f"set EMBEDDING_DIMENSION={len(vectors[0])} and re-ingest"
+            )
+        return vectors
+
+
 class VoyageEmbedder(Embedder):
     name = "voyage"
 
@@ -129,7 +169,16 @@ def build_embedder(
     model: str,
     dimension: int,
     foundry: FoundryClient | None = None,
+    base_url: str | None = None,
+    timeout_s: float = 90.0,
 ) -> Embedder:
+    if provider in ("gemini", "openai", "ollama"):
+        if provider != "ollama" and not api_key:
+            raise RuntimeError(f"{provider.upper()}_API_KEY is required for {provider} embeddings")
+        if not model or not base_url:
+            raise RuntimeError(f"the {provider} embedding provider needs a model and a base URL")
+        client = OpenAICompatClient(ClientConfig(base_url=base_url, api_key=api_key, timeout_s=timeout_s))
+        return OpenAICompatEmbedder(client, model, dimension, provider=provider)
     if provider == "foundry":
         if foundry is None:
             raise RuntimeError("AZURE_FOUNDRY_ENDPOINT and AZURE_FOUNDRY_API_KEY are required for Foundry embeddings")

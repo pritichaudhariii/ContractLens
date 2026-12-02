@@ -7,6 +7,7 @@ import re
 from abc import ABC, abstractmethod
 
 from contractlens.foundry import FoundryClient
+from contractlens.providers import ClientConfig, OpenAICompatClient, chat_completion
 from contractlens.store.memory import tokenize
 
 ABBREVIATIONS = re.compile(
@@ -18,9 +19,15 @@ CONTEXT_BLOCK = re.compile(r"^\[(\d+)\]\s+\((?P<label>[^\n]*)\)[ \t]*\n(?P<body>
 class LLM(ABC):
     name: str
     model: str
+    # Running token counts, so callers (the eval harness) can report usage and cost per question.
+    input_tokens: int = 0
+    output_tokens: int = 0
 
     @abstractmethod
     def complete(self, system: str, user: str, *, max_tokens: int = 1024) -> str: ...
+
+    def usage(self) -> tuple[int, int]:
+        return self.input_tokens, self.output_tokens
 
 
 class AnthropicLLM(LLM):
@@ -39,6 +46,9 @@ class AnthropicLLM(LLM):
             system=system,
             messages=[{"role": "user", "content": user}],
         )
+        usage = getattr(response, "usage", None)
+        self.input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
+        self.output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
         return "".join(block.text for block in response.content if getattr(block, "type", "") == "text").strip()
 
 
@@ -62,7 +72,31 @@ class FoundryLLM(LLM):
                 "max_tokens": max_tokens,
             },
         )
+        usage = out.get("usage") or {}
+        self.input_tokens += int(usage.get("prompt_tokens") or 0)
+        self.output_tokens += int(usage.get("completion_tokens") or 0)
         return (out["choices"][0]["message"].get("content") or "").strip()
+
+
+class OpenAICompatLLM(LLM):
+    """Chat completions on any OpenAI-compatible endpoint (Gemini, OpenAI, OpenRouter, Groq,
+    DeepSeek, Ollama), temperature 0 for reproducible answers."""
+
+    def __init__(
+        self, client: OpenAICompatClient, model: str, *, provider: str = "openai_compat", temperature: float = 0.0
+    ) -> None:
+        self.client = client
+        self.model = model
+        self.name = provider
+        self.temperature = temperature
+
+    def complete(self, system: str, user: str, *, max_tokens: int = 1024) -> str:
+        text, prompt_tokens, completion_tokens = chat_completion(
+            self.client, self.model, system, user, max_tokens=max_tokens, temperature=self.temperature
+        )
+        self.input_tokens += prompt_tokens
+        self.output_tokens += completion_tokens
+        return text
 
 
 class FakeLLM(LLM):
@@ -160,10 +194,21 @@ def build_llm(
     api_key: str | None = None,
     model: str | None = None,
     foundry: FoundryClient | None = None,
+    base_url: str | None = None,
+    timeout_s: float = 90.0,
 ) -> LLM:
+    if provider in ("gemini", "openai", "openrouter", "groq", "deepseek", "ollama"):
+        if provider != "ollama" and not api_key:
+            raise RuntimeError(f"{provider.upper()}_API_KEY is required for the {provider} LLM provider")
+        if not model or not base_url:
+            raise RuntimeError(f"the {provider} LLM provider needs a model and a base URL")
+        client = OpenAICompatClient(ClientConfig(base_url=base_url, api_key=api_key, timeout_s=timeout_s))
+        return OpenAICompatLLM(client, model, provider=provider)
     if provider == "foundry":
         if foundry is None or not model:
-            raise RuntimeError("Azure AI Foundry needs AZURE_FOUNDRY_ENDPOINT, AZURE_FOUNDRY_API_KEY and a deployment name")
+            raise RuntimeError(
+                "Azure AI Foundry needs AZURE_FOUNDRY_ENDPOINT, AZURE_FOUNDRY_API_KEY and a deployment name"
+            )
         return FoundryLLM(foundry, deployment=model)
     if provider == "anthropic":
         if not api_key:
