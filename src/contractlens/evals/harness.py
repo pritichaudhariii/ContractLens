@@ -19,8 +19,9 @@ import yaml
 from contractlens.config import get_settings
 from contractlens.container import Container, build_container
 from contractlens.evals.gold import GoldQuestion, load_gold
-from contractlens.evals.judge import Judge, build_judge
+from contractlens.evals.judge import Judge, JudgeScores, build_judge
 from contractlens.evals.metrics import citation_precision, fact_recall, is_abstention, retrieval_hit, token_f1
+from contractlens.evals.pricing import cost_usd
 from contractlens.models import Answer
 
 log = logging.getLogger(__name__)
@@ -58,6 +59,8 @@ class QuestionResult:
     judge_reason: str
     latency_ms: float
     error: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 @dataclass
@@ -76,6 +79,16 @@ class EvalReport:
     by_category: dict[str, dict[str, float]] = field(default_factory=dict)
     by_document: dict[str, dict[str, float]] = field(default_factory=dict)
     results: list[QuestionResult] = field(default_factory=list)
+    model: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float | None = None
+
+    @property
+    def cost_per_1k_questions_usd(self) -> float | None:
+        if self.cost_usd is None or not self.questions:
+            return None
+        return self.cost_usd / self.questions * 1000
 
 
 class EvalHarness:
@@ -87,6 +100,7 @@ class EvalHarness:
 
     def evaluate_one(self, gold: GoldQuestion) -> QuestionResult:
         started = time.perf_counter()
+        tokens_before = self.container.llm.usage()
         try:
             answer = self.container.lens.ask(gold.question)
         except Exception as err:  # noqa: BLE001 - a crash is a failed question, not a failed run
@@ -113,11 +127,20 @@ class EvalHarness:
                 error=str(err),
             )
         latency = (time.perf_counter() - started) * 1000
-        return self.score(gold, answer, latency)
+        try:
+            result = self.score(gold, answer, latency)
+        except Exception as err:  # noqa: BLE001 - a judge outage must not take the whole run down
+            log.exception("scoring %s failed", gold.id)
+            result = self.score(gold, answer, latency, judge=False)
+            result.error = f"judge: {err}"
+        tokens_after = self.container.llm.usage()
+        result.input_tokens = tokens_after[0] - tokens_before[0]
+        result.output_tokens = tokens_after[1] - tokens_before[1]
+        return result
 
-    def score(self, gold: GoldQuestion, answer: Answer, latency_ms: float) -> QuestionResult:
+    def score(self, gold: GoldQuestion, answer: Answer, latency_ms: float, *, judge: bool = True) -> QuestionResult:
         doc_hit, section_hit = retrieval_hit(answer.retrieved, gold.source.document_id, gold.source.section)
-        judged = self.judge.score(gold, answer)
+        judged = self.judge.score(gold, answer) if judge else JudgeScores(0.0, 0.0, "not judged")
         return QuestionResult(
             id=gold.id,
             question=gold.question,
@@ -154,6 +177,9 @@ class EvalHarness:
                     flush=True,
                 )
         aggregates = aggregate(results)
+        input_tokens = sum(r.input_tokens for r in results)
+        output_tokens = sum(r.output_tokens for r in results)
+        model = self.container.llm.model
         failures = [
             f"{key} {aggregates[key]:.3f} < {threshold:.3f}"
             for key, threshold in self.thresholds.items()
@@ -174,6 +200,10 @@ class EvalHarness:
             by_category=group_aggregates(results, lambda r: r.category),
             by_document=group_aggregates(results, lambda r: r.expected_document),
             results=results,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost_usd(model, input_tokens, output_tokens) if input_tokens or output_tokens else None,
         )
 
 
@@ -247,6 +277,8 @@ def render_markdown(report: EvalReport) -> str:
         "",
         "Components: " + ", ".join(f"{k}={v}" for k, v in report.components.items()),
         "",
+        _usage_line(report),
+        "",
         "| Metric | Value | Threshold | Status |",
         "| --- | ---: | ---: | :---: |",
     ]
@@ -290,6 +322,15 @@ def render_markdown(report: EvalReport) -> str:
             )
             lines.append(f"- **{r.id}** {r.question}  \n  {why}  \n  _{r.answer[:220].replace(chr(10), ' ')}_")
     return "\n".join(lines) + "\n"
+
+
+def _usage_line(report: EvalReport) -> str:
+    if not (report.input_tokens or report.output_tokens):
+        return "Tokens: none (offline model)"
+    per_q = (report.input_tokens + report.output_tokens) / max(report.questions, 1)
+    cost = report.cost_per_1k_questions_usd
+    cost_text = "n/a (no list price)" if cost is None else f"${cost:,.2f} per 1,000 questions at list price"
+    return f"Tokens: {report.input_tokens:,} in / {report.output_tokens:,} out ({per_q:,.0f} per question) · Cost: {cost_text}"
 
 
 # ---- CLI entry -----------------------------------------------------------------------------------
@@ -337,6 +378,7 @@ def run_from_args(args: argparse.Namespace) -> int:
             threshold = thresholds.get(key)
             flag = "" if threshold is None else ("  ✅" if value >= threshold else f"  ❌ (< {threshold})")
             print(f"  {key:<20} {value:>8}{flag}")
+        print(f"\n  {_usage_line(report)}")
         print(f"\n  report: {json_path}\n  summary: {md_path}")
         if report.passed:
             print("\nRESULT: PASS — all release thresholds met")

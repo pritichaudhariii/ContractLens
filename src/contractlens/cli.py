@@ -1,4 +1,5 @@
-"""Command-line entry points: ingest a folder, ask a question, serve the API, run the eval harness."""
+"""Command-line entry points: ingest a folder, ask a question, serve the API, run the eval harness,
+compare models, and run the retrieval ablation."""
 
 from __future__ import annotations
 
@@ -132,6 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_eval)
 
+    sub.add_parser("compare", help="Run the gold questions through several models and write one comparison table")
+    sub.add_parser("retrieval-eval", help="Retrieval ablation: vector vs keyword vs hybrid, scoped vs unscoped")
+
     p = sub.add_parser("graph", help="Print the LangGraph workflow as Mermaid")
     p.set_defaults(func=cmd_graph)
     return parser
@@ -139,6 +143,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=get_settings().log_level, format="%(levelname)s %(name)s: %(message)s")
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # These two have their own option parsers; hand everything after the command name to them.
+    if argv and argv[0] == "compare":
+        from contractlens.evals.compare import main as compare_main
+
+        return compare_main(argv[1:])
+    if argv and argv[0] == "retrieval-eval":
+        from contractlens.evals.retrieval_eval import main as retrieval_main
+
+        return retrieval_main(argv[1:])
     args = build_parser().parse_args(argv)
     return int(args.func(args))
 
