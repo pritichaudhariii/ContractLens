@@ -45,11 +45,14 @@ The gold set is 150 questions over 10 fictional documents written for this proje
 
 | Model | Faithfulness | Relevance | Facts | Retrieval hit | Citation precision | Grounded | Abstained | p50 | p95 | Tokens / question | Cost / 1K questions |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| extractive stand-in (no LLM) | 91% | 59% | 81% | 97% | 93% | 100% | 1% | 0.0s | 0.0s | 0 | $0.00 |
+| extractive stand-in (no LLM) | 98% | 82% | 83% | 97% | 95% | 100% | 1% | 0.4s | 1.4s | 0 | $0.00 |
+| `gemini-3.5-flash-lite` (gemini) | 99% | 97% | 97% | 97% | 99% | 98% | 2% | 3.7s | 16.2s | 1,723 | $0.63 |
 
 *Faithfulness* and *relevance* are the judge's scores (claims supported by the passages; answer matches the reference). *Facts* is the share of expected facts present in the answer. *Retrieval hit* is whether the gold document reached the model. *Citation precision* is the share of citations pointing at the gold document. *Grounded* is the share of answers where every citation passed the grounding check. Cost uses list prices from `contractlens/evals/pricing.py`; the judge's own tokens are not included.
 
-**Where this table stands.** The row above is the offline floor: an extractive stand-in that copies the best-matching sentences out of the retrieved passages, scored by the heuristic judge. Its retrieval hit rate, citation precision and grounded rate exercise the same code that runs with a real model, which is why those columns are already high; its relevance is bounded by extraction. Model rows are added with `contractlens compare -c gemini:gemini-3.5-flash-lite -c openai:gpt-4.1-mini ...` on the same questions with one pinned LLM judge, and the JSON behind every row lands in `docs/eval_reports/compare/`. The first real-model row (Gemini 3.5 Flash-Lite, LLM judge) is queued behind the free tier's daily request cap, which today's runs used up; it will replace this paragraph.
+**What this run showed (2026-12-03, free-tier Gemini).** Gemini 3.5 Flash-Lite answered 97% of the questions with the same substance as the reference, contained 97% of the expected facts, and 99% of its citations pointed at the right document, at about 1,700 tokens and 0.06 cents per question. The stand-in's gap is where you would expect it: on `clause`, `list` and `date` questions (relevance 0.63 to 0.68 by category) an extractive answer cannot compose the clause into a reply, while a model can. Retrieval hit rate is identical in both rows because retrieval is the same code; only the answering changes. The model abstained on 2% of questions (3 of 150) where the gold set says the answer is in the corpus, which is the honest cost of the "answer only from the passages" rule, and three questions across both rows hit a dropped connection to the provider and count as zeros rather than being re-run.
+
+One caveat on the judge: it is the same model as the candidate, which is known to flatter. The harness pins one judge across every row so rows stay comparable; swapping in a stronger, different judge is `--judge openai:gpt-4.1` once a key is available. The JSON behind every row is in `docs/eval_reports/compare/`.
 
 ### What each retrieval decision is worth
 
